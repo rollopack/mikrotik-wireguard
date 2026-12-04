@@ -116,7 +116,9 @@ class WireGuardManagerTest extends TestCase {
             'client_private_key_base64_goes_here',
             'server_public_key_base64_goes_here',
             'vpn.example.com:13231',
-            '3.0.0.0/24,192.168.111.0/24'
+            '3.0.0.0/24,192.168.111.0/24',
+            '',
+            'client_preshared_key_base64'
         );
 
         $this->assertTrue(str_contains($config, '[Interface]'), 'Config should contain [Interface] section');
@@ -127,6 +129,7 @@ class WireGuardManagerTest extends TestCase {
         $this->assertTrue(str_contains($config, 'Endpoint = vpn.example.com:13231'), 'Config should contain endpoint');
         $this->assertTrue(str_contains($config, 'AllowedIPs = 3.0.0.0/24,192.168.111.0/24'), 'Config should contain allowed IPs');
         $this->assertTrue(str_contains($config, 'PersistentKeepalive = 25'), 'Config should contain persistent keepalive');
+        $this->assertTrue(str_contains($config, 'PresharedKey = client_preshared_key_base64'), 'Config should contain the peer PSK');
     }
 
     public function testConfigFormattingIncludesDns() {
@@ -153,11 +156,13 @@ class WireGuardManagerTest extends TestCase {
             'test-client',
             '3.0.0.1',
             '3.0.0.0/24',
-            '1.1.1.1, 1.0.0.1'
+            '1.1.1.1, 1.0.0.1',
+            'client_preshared_key_base64'
         );
 
         $this->assertTrue(str_contains($script, 'endpoint-address="2001:db8::1" endpoint-port=13231'), 'RSC should parse bracketed IPv6 endpoints');
         $this->assertTrue(str_contains($script, '/ip dns set servers="1.1.1.1, 1.0.0.1"'), 'RSC should configure client DNS');
+        $this->assertTrue(str_contains($script, 'preshared-key="client_preshared_key_base64"'), 'RSC should contain the peer PSK');
     }
 
     public function testGetPeers() {
@@ -233,6 +238,18 @@ class WireGuardManagerTest extends TestCase {
         $this->assertEquals('WireGuard-ResNovae', $putRequest['data']['interface']);
         $this->assertEquals('3.0.0.2/32', $putRequest['data']['allowed-address']);
         $this->assertEquals('Test-Client-New', $putRequest['data']['name']);
+        $psk = $putRequest['data']['preshared-key'] ?? '';
+        $pskBytes = base64_decode($psk, true);
+        $this->assertTrue($pskBytes !== false && strlen($pskBytes) === 32, 'RouterOS should receive a Base64 PSK containing 32 random bytes');
+        $this->assertEquals(base64_encode($pskBytes), $psk, 'Generated PSK should use canonical Base64 encoding');
+        $this->assertTrue(str_contains($result['config'], "PresharedKey = $psk"), 'The .conf export should contain the generated PSK');
+        $this->assertTrue(
+            strpos($result['config'], '[Peer]') < strpos($result['config'], "PresharedKey = $psk"),
+            'PresharedKey must be in the [Peer] section'
+        );
+        $this->assertTrue(str_contains($result['script'], "preshared-key=\"$psk\""), 'The .rsc export should contain the generated PSK');
+        $this->assertFalse(array_key_exists('preshared_key', $result), 'The PSK must not be returned as a separate peer field');
+        $this->assertFalse(array_key_exists('preshared-key', $result), 'The RouterOS attribute must not be returned as a separate peer field');
     }
 
     public function testAddPeerRscUsesConfiguredInterface() {
@@ -654,6 +671,83 @@ class WireGuardManagerTest extends TestCase {
         }
         $this->assertNotEmpty($patchRequest, 'A PATCH request should have been made to regenerate key');
         $this->assertEquals($result['public_key'], $patchRequest['data']['public-key']);
+        $psk = $patchRequest['data']['preshared-key'] ?? '';
+        $pskBytes = base64_decode($psk, true);
+        $this->assertTrue($pskBytes !== false && strlen($pskBytes) === 32, 'Regeneration should send a valid Base64 PSK to RouterOS');
+        $this->assertTrue(str_contains($result['config'], "PresharedKey = $psk"), 'The regenerated .conf should contain the new PSK');
+        $this->assertTrue(str_contains($result['script'], "preshared-key=\"$psk\""), 'The regenerated .rsc should contain the new PSK');
+        $this->assertFalse(array_key_exists('preshared_key', $result), 'Regeneration must not return the PSK as a separate field');
+    }
+
+    public function testRegeneratePeerByIdReturnsTheCompleteReplacementConfig(): void {
+        $mockClient = $this->peerMock();
+        $manager = new WireGuardManager($mockClient, $this->peerManagerConfig());
+
+        $result = $manager->regeneratePeerById('*1c');
+
+        $this->assertEquals('Cliente-X', $result['name']);
+        $this->assertEquals('3.0.0.2', $result['ip']);
+        $this->assertTrue(str_contains($result['config'], 'PresharedKey = '));
+        $this->assertTrue(str_contains($result['script'], 'preshared-key="'));
+    }
+
+    public function testUnsupportedPskDoesNotCreatePeerOrLeakKeyInTheError(): void {
+        $mockClient = new class extends MockMikrotikRestClient {
+            public ?string $attemptedPsk = null;
+
+            public function addPeer(array $payload): array {
+                $this->attemptedPsk = $payload['preshared-key'] ?? null;
+                throw new RuntimeException('Unsupported preshared-key ' . $this->attemptedPsk);
+            }
+        };
+        $mockClient->setResponse('GET', '/interface/wireguard/peers', []);
+        $mockClient->setResponse('GET', '/interface/wireguard', [
+            ['name' => 'WireGuard-ResNovae', 'public-key' => 'SERVER_PUBLIC_KEY']
+        ]);
+
+        $manager = new WireGuardManager($mockClient, [
+            'interface' => 'WireGuard-ResNovae',
+            'subnet' => '3.0.0.0/24',
+            'server_ip' => '3.0.0.1',
+            'endpoint' => 'vpn.example.com:13231',
+            'client_allowed_ips' => '3.0.0.0/24',
+        ]);
+
+        try {
+            $manager->addPeer('Unsupported-Router');
+            $this->assertTrue(false, 'Creation must fail when the router rejects its PSK');
+        } catch (RuntimeException $e) {
+            $this->assertTrue(str_contains($e->getMessage(), 'mandatory preshared-key'));
+            $this->assertFalse(str_contains($e->getMessage(), (string)$mockClient->attemptedPsk));
+            $this->assertNotEmpty($mockClient->attemptedPsk, 'Creation must attempt a PSK-bearing request, never a fallback');
+        }
+    }
+
+    public function testPeerListExposesOnlyBooleanPskState(): void {
+        $mockClient = new MockMikrotikRestClient();
+        $mockClient->setResponse('GET', '/interface/wireguard/peers', [
+            [
+                '.id' => '*1c',
+                'interface' => 'WireGuard-ResNovae',
+                'name' => 'Peer-With-PSK',
+                'allowed-address' => '3.0.0.2/32',
+                'preshared-key' => 'do-not-expose-this-key',
+            ],
+            [
+                '.id' => '*1d',
+                'interface' => 'WireGuard-ResNovae',
+                'name' => 'Legacy-Peer',
+                'allowed-address' => '3.0.0.3/32',
+            ],
+        ]);
+
+        $peers = $mockClient->getPeers();
+
+        $this->assertTrue($peers[0]['uses_psk']);
+        $this->assertFalse($peers[1]['uses_psk']);
+        $this->assertFalse(array_key_exists('preshared-key', $peers[0]));
+        $this->assertFalse(array_key_exists('preshared_key', $peers[0]));
+        $this->assertFalse(str_contains(json_encode($peers), 'do-not-expose-this-key'));
     }
 
     public function testRegeneratePeerNotFound() {

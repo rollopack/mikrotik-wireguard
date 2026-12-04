@@ -48,6 +48,7 @@ class MockMikrotikRestClient implements ClientInterface {
                     $out[$f] = $peer[$f];
                 }
             }
+            $out['uses_psk'] = !empty($peer['preshared-key']);
             $out['rx_formatted'] = WireGuardManager::formatBytes($peer['rx'] ?? 0);
             $out['tx_formatted'] = WireGuardManager::formatBytes($peer['tx'] ?? 0);
             $out['handshake_formatted'] = WireGuardManager::formatHandshake($peer['last-handshake'] ?? '');

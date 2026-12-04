@@ -1,6 +1,6 @@
 # MikroTik WireGuard Peer Manager
 
-A lightweight PHP web dashboard for managing WireGuard peers on a MikroTik RouterOS 7 CHR. Features automatic IP allocation, X25519 key generation, client configuration export, and full i18n support (Italian/English).
+A lightweight PHP web dashboard for managing WireGuard peers on a MikroTik RouterOS 7 CHR. Features automatic IP allocation, X25519 key generation, mandatory per-peer preshared keys, client configuration export, and full i18n support (Italian/English).
 
 ![Dashboard Screenshot](screenshots/Dashboard-2.0.0.png)
 ![Export Modal Screenshot](screenshots/Export-2.5-QR.png)
@@ -10,7 +10,7 @@ A lightweight PHP web dashboard for managing WireGuard peers on a MikroTik Route
 - **Web Dashboard** — CRUD WireGuard peers via browser
 - **Multi-Server** — Switch between MikroTik CHRs via header dropdown; separate configs per server
 - **Auto IP Allocation** — Scans subnet, assigns next free IP
-- **X25519 Key Gen** — `libsodium`-based key pairs with regeneration support
+- **Peer Security** — `libsodium`-based X25519 keys and a mandatory 32-byte CSPRNG preshared key (PSK) for each newly created or intentionally regenerated peer
 - **Config Export** — Download `.conf` or `.rsc` per peer, or scan the `.conf` as a QR code in the dashboard. The QR Code tab is available after peer creation or key regeneration.
 - **DNAT Port Display** — Winbox port calculated per peer (`dnat_base + octet3 × multiplier + octet4`)
 - **Live Status** — Auto-refresh (default 30s), handshake/traffic monitoring, interface online/offline badge
@@ -23,7 +23,7 @@ A lightweight PHP web dashboard for managing WireGuard peers on a MikroTik Route
 ## Requirements
 
 - **PHP 8.0+** with `ext-sodium`, `ext-json`, `allow_url_fopen=On`
-- **MikroTik RouterOS 7.0+** with REST API (port 443) or Native API (port 8728/8729) enabled
+- **MikroTik RouterOS 7.1+** with REST API (port 443) or Native API (port 8728/8729) enabled
 - **Python 3.8+** + `librouteros` — only for `native` API mode
 
 ## Quick Start
@@ -87,7 +87,9 @@ The active server is resolved in this order:
 
 `client_export_metadata` controls the RouterOS peer metadata used by `show-client-config` and QR generation. Keep it enabled for RouterOS 7.21+; set it to `false` when connecting to an older CHR. Generated `.conf` and `.rsc` files remain available in either mode.
 
-The dashboard QR code contains the complete WireGuard `.conf` configuration, including the private key. It is generated locally in the browser, is not sent to a third-party service, and is cleared when the modal closes. Scan it from the WireGuard mobile app, or use the `.conf` download for manual import.
+New peers always receive a server-generated PSK through the RouterOS peer `preshared-key` property. The official [RouterOS WireGuard manual](https://help.mikrotik.com/docs/spaces/ROS/pages/69664792/WireGuard) documents this as a Base64 sensitive peer property, though it does not specify the first RouterOS release that introduced it. The project minimum is RouterOS 7.1+ for WireGuard; if a particular build or API user rejects `preshared-key`, creation or regeneration fails with an explicit error and the dashboard never retries without a PSK. Existing peers are not migrated automatically and receive a PSK only when regenerated intentionally.
+
+The dashboard QR code contains the complete WireGuard `.conf` configuration, including the private key and PSK. It is generated locally in the browser, is not sent to a third-party service, and is cleared when the modal closes. Scan it from the WireGuard mobile app, or use the `.conf` download for manual import. Regenerating a peer replaces both its public key and PSK, so the previous client configuration stops working and must be replaced.
 
 ## API Modes
 

@@ -38,7 +38,7 @@ interface ClientInterface
     /**
      * Add a new WireGuard peer.
      *
-     * @param array $payload Peer data (interface, public-key, allowed-address, name)
+     * @param array $payload Peer data, including the mandatory `preshared-key`.
      * @return array Created peer data including .id
      * @throws Exception on failure.
      */
@@ -48,7 +48,7 @@ interface ClientInterface
      * Update an existing WireGuard peer.
      *
      * @param string $id Peer ID (e.g., *1c)
-     * @param array $payload Update data (name, public-key, etc.)
+     * @param array $payload Update data (name, public-key, mandatory `preshared-key` for credential rotation, etc.)
      * @return void
      * @throws Exception on failure.
      */

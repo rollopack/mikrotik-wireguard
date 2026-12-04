@@ -1,12 +1,13 @@
 <?php
 
 require_once __DIR__ . '/ClientInterface.php';
+require_once __DIR__ . '/SensitiveDataRedactor.php';
 
 class MikrotikRestClient implements ClientInterface {
     /** Fields the dashboard needs from every peer (RouterOS `.proplist`). */
     private const PEER_FIELDS = [
         '.id', 'name', 'interface', 'allowed-address', 'last-handshake',
-        'current-endpoint-address', 'disabled', 'rx', 'tx',
+        'current-endpoint-address', 'disabled', 'rx', 'tx', 'preshared-key',
     ];
 
     /** Fields needed for IP allocation across interfaces. */
@@ -127,7 +128,7 @@ class MikrotikRestClient implements ClientInterface {
             } else {
                 $errorMessage .= ': ' . substr($response, 0, 200);
             }
-            throw new Exception($errorMessage);
+            throw new Exception(SensitiveDataRedactor::redact($errorMessage, $data ?? []));
         }
         
         return is_array($decoded) ? $decoded : [];
@@ -202,6 +203,7 @@ class MikrotikRestClient implements ClientInterface {
                     $out[$f] = $peer[$f];
                 }
             }
+            $out['uses_psk'] = !empty($peer['preshared-key']);
             $out['disabled'] = WireGuardManager::normalizeBool($peer['disabled'] ?? false);
             $out['rx_formatted'] = WireGuardManager::formatBytes($peer['rx'] ?? 0);
             $out['tx_formatted'] = WireGuardManager::formatBytes($peer['tx'] ?? 0);
@@ -318,6 +320,9 @@ class MikrotikRestClient implements ClientInterface {
      */
     public function addPeer(array $payload): array
     {
+        if (empty($payload['preshared-key'])) {
+            throw new InvalidArgumentException('A preshared-key is mandatory when creating a WireGuard peer.');
+        }
         return $this->request('PUT', '/interface/wireguard/peers', $payload);
     }
 
@@ -331,6 +336,9 @@ class MikrotikRestClient implements ClientInterface {
      */
     public function updatePeer(string $id, array $payload): void
     {
+        if (array_key_exists('public-key', $payload) && empty($payload['preshared-key'])) {
+            throw new InvalidArgumentException('A preshared-key is mandatory when rotating a WireGuard peer key.');
+        }
         $this->request('PATCH', '/interface/wireguard/peers/' . $id, $payload);
     }
 

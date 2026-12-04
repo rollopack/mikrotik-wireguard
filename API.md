@@ -1,6 +1,6 @@
 # Public API
 
-Machine-to-machine endpoint for creating WireGuard peers programmatically (e.g. from another tool that generates client configs). It returns the assigned IP, the key pair and the ready-to-use `.conf`/`.rsc`.
+Machine-to-machine endpoint for creating WireGuard peers programmatically (e.g. from another tool that generates client configs). It returns the assigned IP, the key pair and the ready-to-use `.conf`/`.rsc`, which contain the mandatory generated PSK.
 
 ## Setup
 
@@ -60,9 +60,9 @@ Content-Type: application/json
 
 | Action | Method | Input | Purpose |
 |--------|--------|-------|---------|
-| `create_peer` | `POST` | JSON `{name}` | Create a new peer, returns IP + key pair + config/script |
+| `create_peer` | `POST` | JSON `{name}` | Create a new peer with a generated PSK; returns IP + key pair + config/script |
 | `check_peer` | `GET` | `?name=` | Check if a peer name already exists, returns its current IP |
-| `regenerate_peer` | `POST` | JSON `{name}` | Regenerate the key pair of an existing peer (same name/IP, new keys) |
+| `regenerate_peer` | `POST` | JSON `{name}` | Regenerate the key pair and PSK of an existing peer (same name/IP, replacement config) |
 | `delete_peer` | `POST` | JSON `{name}` | Delete a peer by name (irreversible) |
 | `toggle_peer` | `POST` | JSON `{name, disabled}` | Enable/disable a peer without touching its config or keys (`disabled: true/false`) |
 
@@ -89,6 +89,8 @@ Content-Type: application/json
 
 - `peer.config` is a ready-to-use WireGuard `.conf` for the client.
 - `peer.script` is a MikroTik `.rsc` script for the client router.
+- The generated PSK appears only inside these protected configuration exports; it is not returned as a separate response field.
+- The Public API responses use `Cache-Control: no-store`. Treat the key pair and configuration exports as secrets, just like the private key.
 
 ### `check_peer` success (`200`) — `exists` is `false` when the name is free:
 
@@ -100,7 +102,7 @@ Content-Type: application/json
 }
 ```
 
-### `regenerate_peer` success (`200`) — same shape as `create_peer`, with the **unchanged IP** and a fresh key pair:
+### `regenerate_peer` success (`200`) — same shape as `create_peer`, with the **unchanged IP**, fresh keys and a fresh PSK:
 
 ```json
 {
@@ -108,6 +110,8 @@ Content-Type: application/json
   "peer": {".id": "*1c", "name": "peer-name", "ip": "3.0.0.2", "public_key": "...", "private_key": "...", "config": "...", "script": "..."}
 }
 ```
+
+Regeneration immediately replaces both RouterOS peer credentials. The previous client configuration stops working; install the returned replacement `.conf` or `.rsc`. Existing peers are not changed unless this action is explicitly invoked.
 
 ### `delete_peer` success (`200`):
 

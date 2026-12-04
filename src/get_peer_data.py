@@ -119,6 +119,15 @@ def main():
                 Key('interface'),
                 Key('public-key'),
                 Key('disabled'),
+                Key('preshared-key'),
+            ]
+            allocation_fields = [
+                Key('.id'),
+                Key('name'),
+                Key('allowed-address'),
+                Key('interface'),
+                Key('public-key'),
+                Key('disabled'),
             ]
             iface_fields = [
                 Key('name'),
@@ -149,6 +158,7 @@ def main():
                                 'allowed-address': p.get('allowed-address', ''),
                                 'interface': p.get('interface', ''),
                                 'public-key': p.get('public-key', ''),
+                                'uses_psk': bool(p.get('preshared-key')),
                             }
                         else:
                             result[name] = {
@@ -160,6 +170,7 @@ def main():
                                 'allowed-address': '',
                                 'interface': '',
                                 'public-key': '',
+                                'uses_psk': False,
                             }
                 else:
                     # Query all peers on interface
@@ -183,6 +194,7 @@ def main():
                                 'interface': p.get('interface', ''),
                                 'public-key': p.get('public-key', ''),
                                 'disabled': p.get('disabled', 'no'),
+                                'uses_psk': bool(p.get('preshared-key')),
                             }
                 
                 # Also return the WireGuard interface entry (public key and
@@ -206,7 +218,7 @@ def main():
             
             elif action == 'get_all_peers':
                 # Query all peers without interface filter
-                query = api.path('/interface/wireguard/peers').select(*peer_fields)
+                query = api.path('/interface/wireguard/peers').select(*allocation_fields)
                 peers = list(query)
                 for p in peers:
                     name = p.get('name', p.get('.id', ''))
@@ -249,11 +261,14 @@ def main():
             
             elif action == 'add_peer':
                 payload = config.get('payload', {})
-                required_fields = ['interface', 'public-key', 'allowed-address', 'name']
+                required_fields = ['interface', 'public-key', 'preshared-key', 'allowed-address', 'name']
                 for field in required_fields:
                     if field not in payload:
                         print(json.dumps({"error": f"Missing required payload field: {field}"}))
                         sys.exit(1)
+                if not payload['preshared-key']:
+                    print(json.dumps({"error": "A preshared-key is mandatory when creating a WireGuard peer"}))
+                    sys.exit(1)
                 
                 # Add peer via librouteros. Forward optional RouterOS
                 # client-export metadata when present so native API mode matches
@@ -262,6 +277,7 @@ def main():
                 peer_data = {
                     'interface': payload['interface'],
                     'public-key': payload['public-key'],
+                    'preshared-key': payload['preshared-key'],
                     'allowed-address': payload['allowed-address'],
                     'name': payload['name'],
                 }
@@ -285,6 +301,9 @@ def main():
                 
                 if not peer_id:
                     print(json.dumps({"error": "peer_id required for update_peer"}))
+                    sys.exit(1)
+                if 'public-key' in update_data and not update_data.get('preshared-key'):
+                    print(json.dumps({"error": "A preshared-key is mandatory when rotating a WireGuard peer key"}))
                     sys.exit(1)
                 
                 # Update peer via librouteros - path().update() passes .id in kwargs

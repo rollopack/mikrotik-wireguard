@@ -108,44 +108,14 @@ try {
         if (empty($id)) {
             throw new Exception(t($lang, 'api.id_required'));
         }
-        $keys = $manager->regenerateKey($id);
-
-        $peers = $manager->getPeers();
-        $peerData = null;
-        foreach ($peers as $p) {
-            if ($p['.id'] === $id) {
-                $peerData = $p;
-                break;
-            }
-        }
-
-        $confContent = null;
-        $scriptContent = null;
-        if ($peerData) {
-            $peerIp = explode('/', $peerData['allowed-address'] ?? '')[0];
-            $serverPubKey = $manager->getServerPublicKey();
-            $confContent = WireGuardManager::generateConfig(
-                $peerIp, $keys['private_key'], $serverPubKey,
-                $config['endpoint'], $config['client_allowed_ips'],
-                $config['client_dns'] ?? ''
-            );
-            $scriptContent = WireGuardManager::generateRscScript(
-                $peerIp, $keys['private_key'], $serverPubKey,
-                $config['endpoint'], $config['client_allowed_ips'],
-                $config['interface'],
-                $config['comment'] ?? $config['interface'],
-                $config['server_ip'],
-                $config['subnet'],
-                $config['client_dns'] ?? ''
-            );
-        }
+        $peer = $manager->regeneratePeerById($id);
 
         echo json_encode([
             'success' => true,
-            'public_key' => $keys['public_key'],
-            'private_key' => $keys['private_key'],
-            'config' => $confContent,
-            'script' => $scriptContent,
+            'public_key' => $peer['public_key'],
+            'private_key' => $peer['private_key'],
+            'config' => $peer['config'],
+            'script' => $peer['script'],
         ]);
         exit;
     }

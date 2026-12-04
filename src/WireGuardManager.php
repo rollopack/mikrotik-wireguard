@@ -1,6 +1,7 @@
 <?php
 
 require_once __DIR__ . '/ClientInterface.php';
+require_once __DIR__ . '/SensitiveDataRedactor.php';
 
 class WireGuardManager {
     const SUBNET_REGEX = '/^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)\/([0-9]+)$/';
@@ -32,6 +33,13 @@ class WireGuardManager {
             'private_key' => base64_encode($privateKeyBytes),
             'public_key' => base64_encode($publicKeyBytes)
         ];
+    }
+
+    /**
+     * Generate a WireGuard preshared key from 32 CSPRNG bytes.
+     */
+    private static function generatePresharedKey(): string {
+        return base64_encode(random_bytes(32));
     }
 
     /**
@@ -198,11 +206,13 @@ class WireGuardManager {
 
         $clientIp = $this->calculateNextFreeIp($allPeers);
         $clientKeys = self::generateKeyPair();
+        $clientPresharedKey = self::generatePresharedKey();
         $serverPublicKey = $this->getServerPublicKey();
 
         $payload = [
             'interface' => $this->config['interface'] ?? '',
             'public-key' => $clientKeys['public_key'],
+            'preshared-key' => $clientPresharedKey,
             'allowed-address' => $clientIp . '/32',
             'name' => $name,
         ];
@@ -222,7 +232,15 @@ class WireGuardManager {
             $payload['client-address'] = $clientIp . '/32';
         }
 
-        $result = $this->client->addPeer($payload);
+        try {
+            $result = $this->client->addPeer($payload);
+        } catch (Exception $e) {
+            $details = SensitiveDataRedactor::redact($e->getMessage(), ['preshared-key' => $clientPresharedKey]);
+            throw new RuntimeException(
+                'Unable to create the peer with the mandatory preshared-key. Verify that RouterOS supports ' .
+                'the preshared-key peer property and that the API user can configure it. Details: ' . $details
+            );
+        }
         $newPeerId = $result['.id'] ?? $this->resolvePeerId($clientKeys, $name);
 
         $this->handleCollision($clientIp, $newPeerId);
@@ -241,7 +259,8 @@ class WireGuardManager {
                 $serverPublicKey,
                 $this->config['endpoint'] ?? '',
                 $this->config['client_allowed_ips'] ?? '',
-                $this->config['client_dns'] ?? ''
+                $this->config['client_dns'] ?? '',
+                $clientPresharedKey
             ),
             'script' => self::generateRscScript(
                 $clientIp,
@@ -253,7 +272,8 @@ class WireGuardManager {
                 $comment,
                 $this->config['server_ip'] ?? '3.0.0.1',
                 $this->config['subnet'] ?? '3.0.0.0/21',
-                $this->config['client_dns'] ?? ''
+                $this->config['client_dns'] ?? '',
+                $clientPresharedKey
             ),
         ];
     }
@@ -339,14 +359,26 @@ class WireGuardManager {
      */
     public function regenerateKey(string $id): array {
         $clientKeys = self::generateKeyPair();
+        $clientPresharedKey = self::generatePresharedKey();
 
-        $payload = [
-            'public-key' => $clientKeys['public_key'],
-        ];
-
-        $this->client->updatePeer($id, $payload);
+        $this->applyRegeneratedCredentials($id, $clientKeys, $clientPresharedKey);
 
         return $clientKeys;
+    }
+
+    private function applyRegeneratedCredentials(string $id, array $clientKeys, string $clientPresharedKey): void {
+        try {
+            $this->client->updatePeer($id, [
+                'public-key' => $clientKeys['public_key'],
+                'preshared-key' => $clientPresharedKey,
+            ]);
+        } catch (Exception $e) {
+            $details = SensitiveDataRedactor::redact($e->getMessage(), ['preshared-key' => $clientPresharedKey]);
+            throw new RuntimeException(
+                'Unable to regenerate the peer with the mandatory preshared-key. Verify that RouterOS supports ' .
+                'the preshared-key peer property and that the API user can configure it. Details: ' . $details
+            );
+        }
     }
 
     /**
@@ -384,38 +416,67 @@ class WireGuardManager {
             throw new Exception("A peer with name '" . $name . "' has no id.");
         }
 
-        $keys = $this->regenerateKey($id);
+        return $this->regeneratePeerFromRecord($peer, $id, $name);
+    }
+
+    /**
+     * Regenerate credentials for a peer selected by its RouterOS ID.
+     *
+     * @param string $id RouterOS peer ID.
+     * @return array Replacement client configuration without a standalone PSK field.
+     */
+    public function regeneratePeerById(string $id): array {
+        foreach ($this->getPeers() as $peer) {
+            if (($peer['.id'] ?? '') === $id) {
+                return $this->regeneratePeerFromRecord($peer, $id, $peer['name'] ?? $id);
+            }
+        }
+        throw new Exception("A peer with id '" . $id . "' was not found.");
+    }
+
+    private function regeneratePeerFromRecord(array $peer, string $id, string $fallbackName): array {
+        $keys = self::generateKeyPair();
+        $clientPresharedKey = self::generatePresharedKey();
         $peerIp = explode('/', $peer['allowed-address'] ?? '')[0];
         $serverPublicKey = $this->getServerPublicKey();
         $comment = $this->config['comment'] ?? ($this->config['interface'] ?? '');
         $interfaceName = $this->config['interface'] ?? 'wg-resnovae';
 
+        // Build the replacement exports before mutating RouterOS, so failures in
+        // local config generation do not invalidate the client's old config.
+        $config = self::generateConfig(
+            $peerIp,
+            $keys['private_key'],
+            $serverPublicKey,
+            $this->config['endpoint'] ?? '',
+            $this->config['client_allowed_ips'] ?? '',
+            $this->config['client_dns'] ?? '',
+            $clientPresharedKey
+        );
+        $script = self::generateRscScript(
+            $peerIp,
+            $keys['private_key'],
+            $serverPublicKey,
+            $this->config['endpoint'] ?? '',
+            $this->config['client_allowed_ips'] ?? '',
+            $interfaceName,
+            $comment,
+            $this->config['server_ip'] ?? '3.0.0.1',
+            $this->config['subnet'] ?? '3.0.0.0/21',
+            $this->config['client_dns'] ?? '',
+            $clientPresharedKey
+        );
+
+        $this->applyRegeneratedCredentials($id, $keys, $clientPresharedKey);
+
         return [
             '.id' => $id,
-            'name' => $peer['name'] ?? $name,
+            'name' => $peer['name'] ?? $fallbackName,
             'ip' => $peerIp,
             'public_key' => $keys['public_key'],
             'private_key' => $keys['private_key'],
-            'config' => self::generateConfig(
-                $peerIp,
-                $keys['private_key'],
-                $serverPublicKey,
-                $this->config['endpoint'] ?? '',
-                $this->config['client_allowed_ips'] ?? '',
-                $this->config['client_dns'] ?? ''
-            ),
-            'script' => self::generateRscScript(
-                $peerIp,
-                $keys['private_key'],
-                $serverPublicKey,
-                $this->config['endpoint'] ?? '',
-                $this->config['client_allowed_ips'] ?? '',
-                $interfaceName,
-                $comment,
-                $this->config['server_ip'] ?? '3.0.0.1',
-                $this->config['subnet'] ?? '3.0.0.0/21',
-                $this->config['client_dns'] ?? ''
-            ),
+            'config' => $config,
+            'script' => $script,
         ];
     }
 
@@ -495,10 +556,12 @@ class WireGuardManager {
         string $serverPublicKey,
         string $serverEndpoint,
         string $clientAllowedIps,
-        string|array $clientDns = ''
+        string|array $clientDns = '',
+        string $clientPresharedKey = ''
     ): string {
         $normalizedDns = self::normalizeClientDns($clientDns);
         $dnsLine = $normalizedDns !== '' ? "DNS = $normalizedDns\n" : '';
+        $presharedKeyLine = $clientPresharedKey !== '' ? "PresharedKey = $clientPresharedKey\n" : '';
         return <<<INI
 [Interface]
 PrivateKey = $clientPrivateKey
@@ -508,7 +571,7 @@ Address = $clientIp/32
 PublicKey = $serverPublicKey
 Endpoint = $serverEndpoint
 AllowedIPs = $clientAllowedIps
-PersistentKeepalive = 25
+{$presharedKeyLine}PersistentKeepalive = 25
 INI;
     }
 
@@ -547,7 +610,8 @@ INI;
         ?string $comment = null,
         string $serverIp = '3.0.0.1',
         string $subnet = '3.0.0.0/21',
-        string|array $clientDns = ''
+        string|array $clientDns = '',
+        string $clientPresharedKey = ''
     ): string {
         // Parse host:port while also handling bracketed IPv6 endpoints.
         $endpoint = parse_url('udp://' . trim($serverEndpoint));
@@ -566,6 +630,9 @@ INI;
         // RouterOS DNS configuration is global, not a WireGuard peer property.
         $normalizedDns = self::normalizeClientDns($clientDns);
         $dnsLine = $normalizedDns !== '' ? "/ip dns set servers=\"$normalizedDns\"\n" : '';
+        $presharedKeyLine = $clientPresharedKey !== ''
+            ? "    preshared-key=\"$clientPresharedKey\" \\\n"
+            : '';
 
         return <<<RSC
 # --- MikroTik Client Setup Script ---
@@ -578,7 +645,7 @@ add name="$interfaceName" private-key="$clientPrivateKey" mtu=1420
 add interface="$interfaceName" public-key="$serverPublicKey" \\
     endpoint-address="$endpointHost" endpoint-port=$endpointPort \\
     allowed-address="$clientAllowedIps" persistent-keepalive=25s \\
-    comment="$comment"
+{$presharedKeyLine}    comment="$comment"
 
 /ip address
 add address="$clientIp/$mask" network="$networkAddress" interface="$interfaceName"

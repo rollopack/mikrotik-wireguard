@@ -1,6 +1,7 @@
 <?php
 
 require_once __DIR__ . '/ClientInterface.php';
+require_once __DIR__ . '/SensitiveDataRedactor.php';
 
 class MikrotikApiClient implements ClientInterface
 {
@@ -98,12 +99,18 @@ class MikrotikApiClient implements ClientInterface
     
     public function addPeer(array $payload): array
     {
+        if (empty($payload['preshared-key'])) {
+            throw new InvalidArgumentException('A preshared-key is mandatory when creating a WireGuard peer.');
+        }
         $result = $this->queryNativeApi([], 'add_peer', ['payload' => $payload]);
         return $result;
     }
     
     public function updatePeer(string $id, array $payload): void
     {
+        if (array_key_exists('public-key', $payload) && empty($payload['preshared-key'])) {
+            throw new InvalidArgumentException('A preshared-key is mandatory when rotating a WireGuard peer key.');
+        }
         $this->queryNativeApi([], 'update_peer', ['peer_id' => $id, 'update_data' => $payload]);
     }
     
@@ -148,6 +155,9 @@ class MikrotikApiClient implements ClientInterface
                 'last-handshake' => $data['last-handshake'] ?? '',
                 'current-endpoint-address' => $data['current-endpoint-address'] ?? '',
                 'public-key' => $data['public-key'] ?? '',
+                'uses_psk' => array_key_exists('uses_psk', $data)
+                    ? WireGuardManager::normalizeBool($data['uses_psk'])
+                    : !empty($data['preshared-key']),
                 'disabled' => WireGuardManager::normalizeBool($data['disabled'] ?? 'no'),
                 'rx' => $data['rx'] ?? '0',
                 'tx' => $data['tx'] ?? '0',
@@ -282,6 +292,7 @@ class MikrotikApiClient implements ClientInterface
             } elseif (!empty($stderr)) {
                 $errorMsg .= ": $stderr";
             }
+            $errorMsg = SensitiveDataRedactor::redact($errorMsg, $input);
             error_log($errorMsg);
             throw new Exception($errorMsg);
         }
@@ -290,13 +301,15 @@ class MikrotikApiClient implements ClientInterface
         
         if (json_last_error() !== JSON_ERROR_NONE) {
             $msg = "Python bridge returned invalid JSON";
-            error_log("$msg: $stdout");
+            error_log($msg);
             throw new Exception($msg);
         }
         
         if (isset($result['error'])) {
-            error_log("Python bridge error: " . $result['error']);
-            throw new Exception("Python bridge error: " . $result['error']);
+            $error = is_scalar($result['error']) ? (string)$result['error'] : 'Unknown bridge error';
+            $error = SensitiveDataRedactor::redact($error, $input);
+            error_log("Python bridge error: " . $error);
+            throw new Exception("Python bridge error: " . $error);
         }
         
         return $result;

@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.7.0] - 2026-12-04
+- **Security**: new peers receive a mandatory server-generated preshared key; intentional regeneration replaces the key and invalidates the previous client configuration.
+- **Added**: client `.conf`, `.rsc` and QR exports include the PSK; the peer list shows an accessible shield indicator without exposing its value.
+
 ## [2.6.2] - 2026-11-10
 - **Performance**: renaming, enabling, disabling and deleting a peer update the row already on screen instead of refetching the whole peer list; an in-flight refresh can no longer overwrite the change.
 - **Performance**: the API releases the PHP session lock before contacting RouterOS, so concurrent dashboard requests no longer wait for each other.

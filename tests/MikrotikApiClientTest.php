@@ -49,6 +49,8 @@ class MikrotikApiClientTest extends TestCase {
                 'allowed-address' => '10.0.0.2/32',
                 'last-handshake' => '5s',
                 'public-key' => 'peer1_pub_key',
+                'uses_psk' => true,
+                'preshared-key' => 'do-not-expose-this-key',
                 'rx' => 1024,
                 'tx' => 2048,
             ],
@@ -67,6 +69,10 @@ class MikrotikApiClientTest extends TestCase {
         $this->assertEquals('Peer1', $peers[0]['name']);
         $this->assertEquals('Peer2', $peers[1]['name']);
         $this->assertEquals('10.0.0.2/32', $peers[0]['allowed-address']);
+        $this->assertTrue($peers[0]['uses_psk']);
+        $this->assertFalse($peers[1]['uses_psk']);
+        $this->assertFalse(array_key_exists('preshared-key', $peers[0]));
+        $this->assertFalse(str_contains(json_encode($peers), 'do-not-expose-this-key'));
     }
 
     public function testGetPeersFormatsHandshake(): void {
@@ -232,11 +238,13 @@ class MikrotikApiClientTest extends TestCase {
             'public-key' => 'new_pub_key',
             'allowed-address' => '10.0.0.5/32',
             'name' => 'NewPeer',
+            'preshared-key' => 'generated-psk',
         ]);
 
         $this->assertCount(1, $client->queryCalls);
         $this->assertEquals('add_peer', $client->queryCalls[0]['action']);
         $this->assertEquals('NewPeer', $client->queryCalls[0]['extraData']['payload']['name']);
+        $this->assertEquals('generated-psk', $client->queryCalls[0]['extraData']['payload']['preshared-key']);
     }
 
     // ── updatePeer ─────────────────────────────────────────────────
@@ -245,12 +253,152 @@ class MikrotikApiClientTest extends TestCase {
         $client = new TestableMikrotikApiClient($this->baseConfig);
         $client->setMockResponse('update_peer', []);
 
-        $client->updatePeer('*1', ['name' => 'Updated']);
+        $client->updatePeer('*1', ['name' => 'Updated', 'public-key' => 'new-pub', 'preshared-key' => 'new-psk']);
 
         $this->assertCount(1, $client->queryCalls);
         $this->assertEquals('update_peer', $client->queryCalls[0]['action']);
         $this->assertEquals('*1', $client->queryCalls[0]['extraData']['peer_id']);
         $this->assertEquals('Updated', $client->queryCalls[0]['extraData']['update_data']['name']);
+        $this->assertEquals('new-psk', $client->queryCalls[0]['extraData']['update_data']['preshared-key']);
+    }
+
+    public function testNativeClientRejectsCreateAndKeyRotationWithoutPsk(): void {
+        $client = new TestableMikrotikApiClient($this->baseConfig);
+
+        foreach ([
+            fn() => $client->addPeer(['interface' => 'WG-Test', 'public-key' => 'pub']),
+            fn() => $client->updatePeer('*1', ['public-key' => 'new-pub']),
+        ] as $operation) {
+            $threw = false;
+            try {
+                $operation();
+            } catch (InvalidArgumentException $e) {
+                $threw = true;
+                $this->assertTrue(str_contains($e->getMessage(), 'preshared-key'));
+            }
+            $this->assertTrue($threw, 'Native client must reject create/key rotation without a PSK');
+        }
+        $this->assertEquals([], $client->queryCalls, 'No native bridge request may omit the mandatory PSK');
+    }
+
+    public function testNativeManagerCreatesAndRegeneratesPeersWithExportedPsk(): void {
+        $client = new TestableMikrotikApiClient($this->baseConfig);
+        $client->setMockResponse('get_all_peers', []);
+        $client->setMockResponse('get_interface', [
+            'WG-Test' => ['public-key' => 'SERVER_PUBLIC_KEY'],
+        ]);
+        $client->setMockResponse('add_peer', ['.id' => '*9']);
+
+        $config = [
+            'interface' => 'WG-Test',
+            'subnet' => '10.0.0.0/24',
+            'server_ip' => '10.0.0.1',
+            'endpoint' => 'vpn.example.com:13231',
+            'client_allowed_ips' => '10.0.0.0/24',
+        ];
+        $manager = new WireGuardManager($client, $config);
+        $created = $manager->addPeer('Native-Peer');
+
+        $createCall = $client->queryCalls[2];
+        $psk = $createCall['extraData']['payload']['preshared-key'];
+        $this->assertTrue(strlen(base64_decode($psk, true)) === 32);
+        $this->assertTrue(str_contains($created['config'], "PresharedKey = $psk"));
+        $this->assertTrue(str_contains($created['script'], "preshared-key=\"$psk\""));
+
+        $client = new TestableMikrotikApiClient($this->baseConfig);
+        $client->setMockResponse('get_peers', [
+            'Native-Peer' => [
+                '.id' => '*9',
+                'allowed-address' => '10.0.0.9/32',
+                'uses_psk' => false,
+            ],
+        ]);
+        $client->setMockResponse('get_interface', [
+            'WG-Test' => ['public-key' => 'SERVER_PUBLIC_KEY'],
+        ]);
+        $client->setMockResponse('update_peer', []);
+        $manager = new WireGuardManager($client, $config);
+        $regenerated = $manager->regeneratePeer('Native-Peer');
+
+        $updateCall = $client->queryCalls[2];
+        $rotatedPsk = $updateCall['extraData']['update_data']['preshared-key'];
+        $this->assertTrue(strlen(base64_decode($rotatedPsk, true)) === 32);
+        $this->assertTrue(isset($updateCall['extraData']['update_data']['public-key']));
+        $this->assertTrue(str_contains($regenerated['config'], "PresharedKey = $rotatedPsk"));
+        $this->assertTrue(str_contains($regenerated['script'], "preshared-key=\"$rotatedPsk\""));
+    }
+
+    public function testNativeBridgeRequestsPskButOnlyReturnsItsPresence(): void {
+        $bridge = file_get_contents(__DIR__ . '/../src/get_peer_data.py');
+
+        $this->assertTrue(str_contains($bridge, "Key('preshared-key')"));
+        $this->assertTrue(str_contains($bridge, "'uses_psk': bool(p.get('preshared-key'))"));
+        $this->assertTrue(str_contains($bridge, "if not payload['preshared-key']:"));
+        $this->assertTrue(str_contains($bridge, "if 'public-key' in update_data and not update_data.get('preshared-key'):"));
+        $this->assertFalse(
+            preg_match("/'preshared-key'\\s*:\\s*p\\.get\\('preshared-key'\\)/", $bridge) === 1,
+            'The bridge must not serialize the PSK value in peer-list results'
+        );
+        $this->assertTrue(
+            str_contains($bridge, "query = api.path('/interface/wireguard/peers').select(*allocation_fields)"),
+            'IP-allocation reads should not depend on PSK property support'
+        );
+    }
+
+    public function testBridgeErrorsAndLogsNeverContainPskValues(): void {
+        $scriptPath = tempnam(sys_get_temp_dir(), 'wg-bridge-');
+        $logPath = tempnam(sys_get_temp_dir(), 'wg-log-');
+        $psk = 'test-psk-must-not-leak';
+        $previousErrorLog = ini_get('error_log');
+
+        try {
+            file_put_contents($scriptPath, <<<'PY'
+import json
+import sys
+
+request = json.load(sys.stdin)
+print(json.dumps({"error": "Router echoed " + request["payload"]["preshared-key"]}))
+sys.exit(1)
+PY
+            );
+            ini_set('error_log', $logPath);
+
+            $client = new MikrotikApiClient([
+                'host' => '127.0.0.1',
+                'username' => 'test',
+                'password' => 'test-password',
+                'interface' => 'WG-Test',
+                'native_api' => [
+                    'port' => 8728,
+                    'tls' => false,
+                    'python_script' => $scriptPath,
+                ],
+            ]);
+
+            $threw = false;
+            try {
+                $client->addPeer([
+                    'interface' => 'WG-Test',
+                    'public-key' => 'public-key',
+                    'preshared-key' => $psk,
+                    'allowed-address' => '10.0.0.2/32',
+                    'name' => 'Peer',
+                ]);
+            } catch (Exception $e) {
+                $threw = true;
+                $this->assertFalse(str_contains($e->getMessage(), $psk));
+            }
+            $this->assertTrue($threw, 'The bridge should report its failure');
+
+            $log = file_get_contents($logPath);
+            $this->assertFalse(str_contains($log, $psk), 'Bridge errors must be redacted before error_log');
+        } finally {
+            if ($previousErrorLog !== false) {
+                ini_set('error_log', $previousErrorLog);
+            }
+            @unlink($scriptPath);
+            @unlink($logPath);
+        }
     }
 
     // ── deletePeer ─────────────────────────────────────────────────

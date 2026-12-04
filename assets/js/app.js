@@ -413,7 +413,7 @@ let lastRenderSignature = null;
 function peerRenderSignature(pagePeers, totalPages) {
     const rows = pagePeers.map(p => [
         p['.id'], p.name, p['allowed-address'], p['handshake_formatted'],
-        p['current-endpoint-address'], p.disabled, p.rx_formatted, p.tx_formatted
+        p['current-endpoint-address'], p.disabled, p.uses_psk, p.rx_formatted, p.tx_formatted
     ].join('\u0001')).join('\u0002');
 
     return [
@@ -487,6 +487,7 @@ function renderPeers(peers) {
         delete: t('js.delete_title')
     };
     const disabledBadge = t('js.disabled_badge');
+    const pskBadgeLabel = t('js.peer_uses_psk');
     const endpointNa = t('js.endpoint_na');
     const unnamed = t('js.unnamed');
     const showDnat = AppConfig.showDnatColumn;
@@ -504,6 +505,19 @@ function renderPeers(peers) {
         const allowedAddress = peer['allowed-address'] || '';
         const toggleTitle = peer.disabled ? titles.enable : titles.disable;
         const toggleIcon = peer.disabled ? ROW_ICONS.enable : ROW_ICONS.disable;
+        const handshakeIndicator = peer.uses_psk === true
+            ? `<span class="handshake-indicator-slot">
+                <span class="handshake-psk-indicator ${isActive ? 'active' : 'inactive'}" role="img" aria-label="${pskBadgeLabel}" title="${pskBadgeLabel}">
+                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M12 3 4.5 6v5.5c0 4.4 3.2 7.8 7.5 9.5 4.3-1.7 7.5-5.1 7.5-9.5V6L12 3Z"></path>
+                        <path d="m9 12 2 2 4-4"></path>
+                    </svg>
+                </span>
+            </span>`
+            : `<span class="handshake-indicator-slot" aria-hidden="true">
+                <span class="handshake-pulse ${isActive ? 'active' : ''}"></span>
+                <span class="handshake-dot-inactive"></span>
+            </span>`;
 
         return `<tr data-peer-ip="${escapeHtml(ip)}"${peer.disabled ? ' class="row-disabled"' : ''}>
             <td data-label="${labels.name}">
@@ -518,9 +532,8 @@ function renderPeers(peers) {
             </td>` : ''}
             <td data-label="${labels.handshake}">
                 <div class="handshake-cell">
-                    <span class="handshake-pulse ${isActive ? 'active' : ''}"></span>
-                    <span class="handshake-dot-inactive"></span>
-                    <span>${escapeHtml(handshake)}</span>
+                    ${handshakeIndicator}
+                    <span class="handshake-value">${escapeHtml(handshake)}</span>
                 </div>
             </td>
             <td data-label="${labels.endpoint}">
