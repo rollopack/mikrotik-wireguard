@@ -2,6 +2,14 @@
 
 A lightweight PHP web dashboard for managing WireGuard peers on a MikroTik RouterOS 7 CHR. Features automatic IP allocation, X25519 key generation, mandatory per-peer preshared keys, client configuration export, and full i18n support (Italian/English).
 
+## Project Status
+
+This project is no longer actively maintained.
+
+Its development and functionality have been superseded by **[Tikpilot²](https://github.com/rollopack/tikpilot2)**, an independent platform that brings MikroTik network management, WireGuard orchestration, monitoring, and automation together in a single solution.
+
+For ongoing development, new features, and continued support, please visit [Tikpilot²](https://github.com/rollopack/tikpilot2).
+
 ![Dashboard Screenshot](screenshots/Dashboard-2.0.0.png)
 ![Export Modal Screenshot](screenshots/Export-2.5-QR.png)
 
